@@ -1,0 +1,6 @@
+#define HWCAP_ISA_I (1 << ('I' - 'A'))
+#define HWCAP_ISA_M (1 << ('M' - 'A'))
+#define HWCAP_ISA_A (1 << ('A' - 'A'))
+#define HWCAP_ISA_F (1 << ('F' - 'A'))
+#define HWCAP_ISA_D (1 << ('D' - 'A'))
+#define HWCAP_ISA_C (1 << ('C' - 'A'))

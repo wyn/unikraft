@@ -1,0 +1,2 @@
+# RISC-V 64-bit. The ISA is rv64gc; there is no CPU menu because the
+# guest is a single user-mode hart.

@@ -1,0 +1,43 @@
+PVM_LDFLAGS-y += -Wl,--entry=_libpvmplat_entry
+PVM_LDFLAGS-y += -Wl,-m,elf64lriscv
+PVM_LDLIBS-y += -lgcc
+
+ifneq ($(UK_IMAGE_NAME_OVERWRITE),)
+PVM_IMAGE := $(BUILD_DIR)/$(UK_IMAGE_NAME_OVERWRITE)
+else
+PVM_IMAGE := $(BUILD_DIR)/$(CONFIG_UK_NAME)_pvm-$(CONFIG_UK_ARCH)
+endif
+PVM_DEBUG_IMAGE := $(PVM_IMAGE).dbg
+
+PVM_LD_SCRIPT_FLAGS := $(addprefix -Wl$(comma)-dT$(comma),\
+			 $(UK_PLAT_PVM_DEF_LDS))
+PVM_LD_SCRIPT_FLAGS += $(addprefix -Wl$(comma)-T$(comma),\
+			$(EXTRA_LD_SCRIPT-y))
+
+$(PVM_DEBUG_IMAGE): $(PVM_ALIBS) $(PVM_ALIBS-y) $(PVM_OLIBS) $(PVM_OLIBS-y) \
+		    $(UK_ALIBS) $(UK_ALIBS-y) $(UK_OLIBS) $(UK_OLIBS-y) \
+		    $(EXTRA_LD_SCRIPT-y) $(UK_PLAT_PVM_DEF_LDS) $(UK_LDEPS)
+	$(call build_cmd,LD,,$@,\
+	       $(LD) \
+			$(PVM_LDFLAGS) $(PVM_LDFLAGS-y) \
+			$(PVM_OLIBS) $(PVM_OLIBS-y) \
+			$(UK_OLIBS) $(UK_OLIBS-y) \
+			-Wl$(comma)--start-group \
+			$(PVM_ALIBS) $(PVM_ALIBS-y) \
+			$(UK_ALIBS) $(UK_ALIBS-y) \
+			-Wl$(comma)--end-group \
+			$(PVM_LDLIBS) $(PVM_LDLIBS-y) \
+			$(LDFLAGS) $(LDFLAGS-y) \
+			$(PVM_LD_SCRIPT_FLAGS) \
+			-o $@)
+
+$(PVM_IMAGE): $(PVM_DEBUG_IMAGE)
+	$(call build_cmd,SCSTRIP,,$@,\
+		$(STRIP) -s \
+			$(SECT_STRIP_FLAGS) $(SECT_STRIP_FLAGS-y) \
+			$< -o $@)
+
+ifeq ($(CONFIG_PLAT_PVM),y)
+UK_DEBUG_IMAGES-y += $(PVM_DEBUG_IMAGE)
+UK_IMAGES-y += $(PVM_IMAGE)
+endif

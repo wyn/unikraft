@@ -1,0 +1,297 @@
+name: static-analysis
+
+on:
+  workflow_dispatch:
+
+  workflow_run:
+    workflows: [integration]
+    types: [completed]
+
+  schedule:
+    - cron: '0 0 * * *'
+
+permissions:
+  contents: read
+
+jobs:
+  # Populates the baseline on the CodeChecker server.
+  # Executes on local branches only, via manual or
+  # scheduled worflow runs.
+  store:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: staging
+          submodules: recursive
+
+      - name: "Load configuration"
+        uses: ./.github/actions/ci-versions
+
+      - name: "Build elfloader"
+        id: build
+        uses: ./.github/actions/build-elfloader
+        with:
+          clang-version: ${{ env.CLANG_VERSION }}
+
+      - name: "Run static analysis"
+        uses: whisperity/codechecker-analysis-action@v1
+        id: codechecker
+        with:
+          version: ${{ env.CODECHECKER_VERSION }}
+          llvm-version: ignore # already installed by the `build` step
+          ignore-analyze-crashes: false
+          config: "${{ github.workspace }}/.codechecker.json"
+          logfile: ${{ steps.build.outputs.logfile }}
+
+          store: true
+          store-url: 'https://codechecker.unikraft.org/unikraft'
+          store-run-name: 'app-elfloader-qemu-x86_64'
+          store-username: ${{ secrets.CODECHECKER_STORE_USER }}
+          store-password: ${{ secrets.CODECHECKER_STORE_PASS }}
+
+      - name: "Check results store status"
+        if: ${{ steps.codechecker.outputs.store-successful == 'false' }}
+        run: exit 1
+
+  # Reports whether a PR introduces new findings.
+  # Notice that this does not depend on success of the `integration` workflow,
+  # as failure may be called by an irrelevant job like libc-tests. Instead,
+  # it depends on the `codechecker-baseline` artifact, which is only uploaded
+  # when the analysis job succeeds.
+  diff:
+    if: >-
+      github.event_name == 'workflow_run' &&
+      contains(fromJSON('["success", "failure"]'), github.event.workflow_run.conclusion)
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read     # to download the artifact of the triggering run
+      contents: read    # to check out the version manifest
+      statuses: write   # to report back on the head commit
+    env:
+      CC_URL: 'https://codechecker.unikraft.org/unikraft'
+      CC_RUN_NAME: 'app-elfloader-qemu-x86_64'
+      BASELINE: '_baseline/reports.baseline'
+      HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - name: "Fetch version manifest"
+        uses: actions/checkout@v4
+        with:
+          ref: staging
+          sparse-checkout: .github/actions/ci-versions
+
+      - name: "Load configuration"
+        uses: ./.github/actions/ci-versions
+
+      - name: "Set commit status: pending"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh api "repos/${{ github.repository }}/statuses/${HEAD_SHA}" \
+            -f state=pending \
+            -f context="static analysis" \
+            -f description="Running static analysis..." \
+            -f target_url="${RUN_URL}"
+
+      - name: "Fetch report hashes"
+        uses: actions/download-artifact@v4
+        with:
+          name: codechecker-baseline
+          path: _baseline
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: "Validate report hashes"
+        run: |
+          set -eu
+          test -f "${BASELINE}"
+          if [ "$(wc -c < "${BASELINE}")" -gt 1048576 ]; then
+            echo "::error title=Static analysis::Report hash list is implausibly large."
+            exit 1
+          fi
+          # Anything other than a bare list of hashes means the producing job
+          # was tampered with; refuse to feed it to CodeChecker.
+          if grep -qvE '^[A-Za-z0-9._:-]{1,128}$' "${BASELINE}"; then
+            echo "::error title=Static analysis::Report hash list contains unexpected content."
+            exit 1
+          fi
+          echo "Comparing $(grep -c '' "${BASELINE}") report hashes against ${CC_RUN_NAME}."
+
+      # We only use CodeChecker to diff, fetch from pip to save some time
+      - name: "Install CodeChecker"
+        run: pip3 install "codechecker==${CODECHECKER_VERSION}"
+
+      - name: "Diff against the stored baseline"
+        id: diff
+        env:
+          CC_USER: ${{ secrets.CODECHECKER_STORE_USER }}
+          CC_PASS: ${{ secrets.CODECHECKER_STORE_PASS }}
+        run: |
+          set -eu
+          umask 0077
+          jq -n --arg url "${CC_URL}" --arg cred "${CC_USER}:${CC_PASS}" \
+            '{client_autologin: true, credentials: {($url): $cred}}' \
+            > ~/.codechecker.passwords.json
+
+          set +e
+          CodeChecker cmd diff --new \
+            --url "${CC_URL}" \
+            --basename "${CC_RUN_NAME}" \
+            --newname "${BASELINE}" \
+            2>&1 | tee diff.log
+          rc=${PIPESTATUS[0]}
+          set -e
+
+          rm -f ~/.codechecker.passwords.json
+
+          case "${rc}" in
+            0) echo "new-findings=false" >> "$GITHUB_OUTPUT" ;;
+            2) echo "new-findings=true"  >> "$GITHUB_OUTPUT" ;;
+            *) echo "::error title=Static analysis::CodeChecker cmd diff failed with exit code ${rc}."
+               exit 1 ;;
+          esac
+
+      - name: "Fetch report details"
+        if: ${{ steps.diff.outputs.new-findings == 'true' }}
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: codechecker-findings
+          path: _details
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: "Fail the job on new findings"
+        if: ${{ steps.diff.outputs.new-findings == 'true' }}
+        env:
+          INTEGRATION_URL: ${{ github.event.workflow_run.html_url }}
+        run: |
+          set -eu
+          # Fetch hashes and annotate with details.
+          sed -n 's/.*baseline report hashes: //p' diff.log \
+            | tr ', ' '\n\n' \
+            | grep -xE '[A-Za-z0-9._:-]{1,128}' \
+            | sort -u > new-hashes.txt || :
+
+          python3 - <<'EOF'
+          import json, os, re
+
+          HASH = re.compile(r'\A[A-Za-z0-9._:-]{1,128}\Z')
+          PATH = re.compile(r'\A[A-Za-z0-9._/+-]{1,200}\Z')
+          CHECKER = re.compile(r'\A[A-Za-z0-9._-]{1,128}\Z')
+          SEVERITY = re.compile(r'\A[A-Z]{1,16}\Z')
+          MAX_ROWS = 100
+
+          def clean(text):
+              """Render an untrusted message as inert markdown table-cell text."""
+              text = re.sub(r'[|`<>\[\]\\]', '', str(text))
+              text = ''.join(c for c in text if c.isprintable() or c.isspace())
+              text = re.sub(r'\s+', ' ', text).strip()
+              return (text[:157] + '...') if len(text) > 160 else text
+
+          def details(path):
+              """hash -> (file:line, checker, severity, message), or {} if unusable."""
+              try:
+                  if os.path.getsize(path) > 8 << 20:
+                      return {}
+                  with open(path, encoding='utf-8') as f:
+                      entries = json.load(f)
+                  if not isinstance(entries, list) or len(entries) > 50000:
+                      return {}
+              except (OSError, ValueError):
+                  return {}
+
+              out = {}
+              for e in entries:
+                  if not isinstance(e, dict):
+                      continue
+                  h, f, c = e.get('hash'), e.get('file'), e.get('checker')
+                  line, sev = e.get('line'), e.get('severity')
+                  if not (isinstance(h, str) and HASH.match(h)):
+                      continue
+                  if not (isinstance(f, str) and PATH.match(f)):
+                      continue
+                  if not (isinstance(c, str) and CHECKER.match(c)):
+                      continue
+                  if not (isinstance(line, int) and 0 <= line <= 10 ** 7):
+                      continue
+                  if not (isinstance(sev, str) and SEVERITY.match(sev)):
+                      sev = ''
+                  out[h] = ('%s:%d' % (f, line), c, sev, clean(e.get('message', '')))
+              return out
+
+          def main():
+              with open('new-hashes.txt', encoding='utf-8') as f:
+                  hashes = [h for h in (l.strip() for l in f) if h and HASH.match(h)]
+              known = details(os.path.join('_details', 'findings.json'))
+              out = []
+              w = out.append
+
+              w('## Static analysis findings')
+              w('')
+
+              if hashes:
+                  w('%d new finding(s):' % (len(hashes)))
+                  w('')
+                  w('| file:line | checker | severity | message |')
+                  w('|---|---|---|---|')
+                  for h in hashes[:MAX_ROWS]:
+                      if h in known:
+                          w('| %s | `%s` | %s | %s |' % known[h])
+                      else:
+                          # No usable annotation: still report the finding.
+                          w('| _unknown_ | `%s` | | details unavailable |' % h)
+                  w('')
+                  if len(hashes) > MAX_ROWS:
+                      w('_%d further report(s) not listed._' % (len(hashes) - MAX_ROWS))
+                      w('')
+              if not known:
+                  w('Report details were unavailable, so only hashes are shown. Look')
+                  w('them up in the `codechecker-report` artifact of the [`integration`')
+                  w('run](%s) that produced these results.'
+                    % os.environ.get('INTEGRATION_URL', ''))
+                  w('')
+
+              with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as f:
+                  f.write('\n'.join(out) + '\n')
+
+          main()
+          EOF
+          exit 1
+
+      - name: "Set commit status: success"
+        if: ${{ always() && !failure() && !cancelled() }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh api "repos/${{ github.repository }}/statuses/${HEAD_SHA}" \
+            -f state=success \
+            -f context="static analysis" \
+            -f description="Passed" \
+            -f target_url="${RUN_URL}"
+
+      - name: "Set commit status: failure"
+        if: ${{ always() && failure() }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh api "repos/${{ github.repository }}/statuses/${HEAD_SHA}" \
+            -f state=failure \
+            -f context="static analysis" \
+            -f description="Failed" \
+            -f target_url="${RUN_URL}"
+
+      - name: "Set commit status: canceled"
+        if: ${{ always() && cancelled() }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh api "repos/${{ github.repository }}/statuses/${HEAD_SHA}" \
+            -f state=failure \
+            -f context="static analysis" \
+            -f description="Canceled" \
+            -f target_url="${RUN_URL}"

@@ -1,0 +1,15 @@
+/* SPDX-License-Identifier: BSD-3-Clause */
+#ifndef __UK_PLAT_PAL_EXCEPT_H__
+#define __UK_PLAT_PAL_EXCEPT_H__
+
+#define UK_PAL_EXCEPT_EVENT_DEBUG pvm_except_event_debug
+#define UK_PAL_EXCEPT_EVENT_ERR_INVALID_OP pvm_except_event_err_invalid_op
+#define UK_PAL_EXCEPT_EVENT_ERR_PAGE_FAULT pvm_except_event_err_page_fault
+#define UK_PAL_EXCEPT_EVENT_ERR_BUS_ERROR pvm_except_event_err_bus_error
+#define UK_PAL_EXCEPT_EVENT_ERR_MATH pvm_except_event_err_math
+#define UK_PAL_EXCEPT_EVENT_ERR_SECURITY pvm_except_event_err_security
+#define UK_PAL_EXCEPT_EVENT_SYSCALL pvm_except_event_syscall
+#define UK_PAL_EXCEPT_EVENT_IRQ pvm_except_event_irq
+#define UK_PAL_EXCEPT_EVENT_UNHANDLED pvm_except_event_unhandled
+
+#endif

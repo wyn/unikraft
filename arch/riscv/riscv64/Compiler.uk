@@ -1,0 +1,6 @@
+# Cross compiler. The sandbox dev shell provides the musl toolchain.
+ifeq ($(call qstrip,$(CONFIG_CROSS_COMPILE)),)
+ifneq ($(CONFIG_UK_ARCH),$(HOSTARCH))
+	CONFIG_CROSS_COMPILE := riscv64-unknown-linux-musl-
+endif
+endif

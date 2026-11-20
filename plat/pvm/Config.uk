@@ -1,0 +1,10 @@
+menuconfig PLAT_PVM
+	bool "PVM sandbox (user-mode RISC-V)"
+	depends on ARCH_RISCV_64
+	select LIBUKBOOT
+	select LIBUKALLOCBBUDDY
+	select LIBUKLCPU
+	select LIBUKPM
+	help
+	  Guest image for riscv-sandbox. Host calls are anonymous mmap,
+	  write to the console, and exit.
