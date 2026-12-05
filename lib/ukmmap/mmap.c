@@ -33,6 +33,8 @@
  */
 
 #include <sys/mman.h>
+#include <errno.h>
+#include <unistd.h>
 #include <uk/alloc.h>
 #include <uk/print.h>
 #include <string.h>
@@ -42,10 +44,145 @@ struct mmap_addr {
 	void *begin;
 	void *end;
 	void *backed;
+	/* Dup of a mapped file, or -1 for an anonymous mapping. NumPy closes
+	 * the fd it passed to mmap before flush, so the writeback keeps its own.
+	 */
+	int fd;
+	off_t offset;
+	int prot;
+	int flags;
 	struct mmap_addr *next;
 };
 
 static struct mmap_addr *mmap_addr;
+
+static struct mmap_addr *mmap_find(void *addr, size_t len)
+{
+	struct mmap_addr *tmp;
+
+	for (tmp = mmap_addr; tmp; tmp = tmp->next) {
+		if (addr < tmp->begin || addr >= tmp->end)
+			continue;
+		if ((char *)addr + len > (char *)tmp->end)
+			return NULL;
+		return tmp;
+	}
+	return NULL;
+}
+
+/* MAP_SHARED writable mappings are a private buffer plus a writeback. msync
+ * and the final munmap copy that buffer to the file at the mapped offset.
+ */
+static int mmap_writeback(struct mmap_addr *m, void *addr, size_t len)
+{
+	size_t done = 0;
+	off_t off;
+
+	if (m->fd < 0 || !(m->prot & PROT_WRITE) || !(m->flags & MAP_SHARED))
+		return 0;
+	if ((m->flags & MAP_PRIVATE))
+		return 0;
+
+	off = m->offset + (off_t)((char *)addr - (char *)m->begin);
+	while (done < len) {
+		ssize_t n = pwrite(m->fd, (char *)addr + done, len - done,
+				   off + (off_t)done);
+
+		if (n < 0) {
+			if (errno == EINTR)
+				continue;
+			return -1;
+		}
+		if (n == 0)
+			break;
+		done += (size_t)n;
+	}
+	return 0;
+}
+
+static int mmap_track(void *mem, size_t len, size_t backed, int fd, off_t off,
+		      int prot, int flags)
+{
+	struct mmap_addr *tmp = mmap_addr, *last = NULL, *new;
+
+	new = uk_malloc(uk_alloc_get_default(), sizeof(*new));
+	if (!new)
+		return -ENOMEM;
+
+	while (tmp) {
+		last = tmp;
+		tmp = tmp->next;
+	}
+
+	new->begin = mem;
+	new->end = (char *)mem + len;
+	new->backed = (char *)mem + backed;
+	new->fd = fd;
+	new->offset = off;
+	new->prot = prot;
+	new->flags = flags;
+	new->next = NULL;
+	if (!mmap_addr)
+		mmap_addr = new;
+	else
+		last->next = new;
+	return 0;
+}
+
+#if CONFIG_LIBVFSCORE
+static void *mmap_file(void *addr, size_t len, int prot, int flags, int fildes,
+		       off_t off)
+{
+	struct uk_alloc *a = uk_alloc_get_default();
+	void *mem;
+	int fd;
+	size_t done = 0;
+
+	if (addr || (flags & MAP_FIXED) || off < 0) {
+		errno = EINVAL;
+		return MAP_FAILED;
+	}
+
+	fd = dup(fildes);
+	if (fd < 0)
+		return MAP_FAILED;
+
+	mem = uk_memalign(a, __PAGE_SIZE, len);
+	if (!mem) {
+		close(fd);
+		errno = ENOMEM;
+		return MAP_FAILED;
+	}
+	memset(mem, 0, len);
+
+	while (done < len) {
+		ssize_t n = pread(fd, (char *)mem + done, len - done,
+				  off + (off_t)done);
+
+		if (n < 0) {
+			int err = errno;
+
+			if (err == EINTR)
+				continue;
+			uk_free(a, mem);
+			close(fd);
+			errno = err;
+			return MAP_FAILED;
+		}
+		if (n == 0)
+			break;
+		done += (size_t)n;
+	}
+
+	if (mmap_track(mem, len, len, fd, off, prot, flags) < 0) {
+		uk_free(a, mem);
+		close(fd);
+		errno = ENOMEM;
+		return MAP_FAILED;
+	}
+	return mem;
+}
+#endif /* CONFIG_LIBVFSCORE */
 
 /**
  * This is not a correct implementation of mmap. It is just a trick that works
@@ -68,34 +205,49 @@ static struct mmap_addr *mmap_addr;
 UK_SYSCALL_DEFINE(void*, mmap, void*, addr, size_t, len, int, prot,
 		int, flags, int, fildes, off_t, off)
 {
-	struct mmap_addr *tmp = mmap_addr, *last = NULL, *new = NULL;
+	struct mmap_addr *tmp = mmap_addr;
 
 	if (!len) {
 		errno = EINVAL;
 		return (void *) -1;
 	}
 
-	/* Check if parameters match the ones that go use
-	 * Otherwise return 0 (unimplemented mmap)
+#if CONFIG_LIBVFSCORE
+	/* Anonymous mappings pass fd -1. A real fd is a file map: read the
+	 * bytes now and let msync write shared dirty pages back.
 	 */
-	if (fildes != -1 || off)
+	if (fildes != -1 && !(flags & MAP_ANONYMOUS))
+		return mmap_file(addr, len, prot, flags, fildes, off);
+#endif /* CONFIG_LIBVFSCORE */
+
+	/* Check if parameters match the ones that go use.
+	 * Otherwise the mapping is not implemented.
+	 */
+	if (fildes != -1 || off) {
+		errno = ENODEV;
 		return MAP_FAILED;
-	if (!(prot & (PROT_READ|PROT_WRITE)) && (prot != 0))
+	}
+	if (!(prot & (PROT_READ|PROT_WRITE)) && (prot != 0)) {
+		errno = EINVAL;
 		return MAP_FAILED;
+	}
 	if (!(flags & (MAP_ANON|MAP_PRIVATE)) &&
 			!(flags & (MAP_FIXED|MAP_ANON|MAP_PRIVATE)) &&
-			!(flags & (MAP_NORESERVE|MAP_ANON|MAP_PRIVATE)))
+			!(flags & (MAP_NORESERVE|MAP_ANON|MAP_PRIVATE))) {
+		errno = EINVAL;
 		return MAP_FAILED;
+	}
 
 	while (tmp) {
 		if (addr && addr >= tmp->begin && addr < tmp->end) {
-			if ((char *)addr + len > (char *)tmp->backed)
+			if ((char *)addr + len > (char *)tmp->backed) {
+				errno = ENOMEM;
 				return MAP_FAILED;
+			}
 			if (prot & (PROT_READ | PROT_WRITE))
 				memset(addr, 0, len);
 			return addr;
 		}
-		last = tmp;
 		tmp = tmp->next;
 	}
 
@@ -118,27 +270,17 @@ UK_SYSCALL_DEFINE(void*, mmap, void*, addr, size_t, len, int, prot,
 		return MAP_FAILED;
 	}
 
-	new = uk_malloc(uk_alloc_get_default(), sizeof(struct mmap_addr));
-	if (!new) {
-		uk_free(uk_alloc_get_default(), mem);
-		errno = ENOMEM;
-		return MAP_FAILED;
-	}
-
 	/* Committed mappings are used immediately. Reservations are zeroed
 	 * on the MAP_FIXED commit of each slice.
 	 */
 	if (prot != 0)
 		memset(mem, 0, backed);
 
-	new->begin = mem;
-	new->end = mem + len;
-	new->backed = mem + backed;
-	new->next = NULL;
-	if (!mmap_addr)
-		mmap_addr = new;
-	else
-		last->next = new;
+	if (mmap_track(mem, len, backed, -1, 0, prot, flags) < 0) {
+		uk_free(uk_alloc_get_default(), mem);
+		errno = ENOMEM;
+		return MAP_FAILED;
+	}
 	return mem;
 }
 
@@ -174,12 +316,21 @@ UK_SYSCALL_DEFINE(int, munmap, void*, addr, size_t, len)
 			if (len != (__uptr)tmp->end - (__uptr)tmp->begin)
 				return 0;
 
-			/* Caller wants to unmap the whole region. Easy! */
+			/* Dropping a shared writable map writes it back first.
+			 * Leave the map in place if that write fails.
+			 */
+			if (mmap_writeback(tmp, tmp->begin,
+					   (size_t)((char *)tmp->end -
+						    (char *)tmp->begin)) < 0)
+				return -1;
+
 			if (!prev)
 				mmap_addr = tmp->next;
 			else
 				prev->next = tmp->next;
 
+			if (tmp->fd >= 0)
+				close(tmp->fd);
 			uk_free(uk_alloc_get_default(), tmp);
 			uk_free(uk_alloc_get_default(), addr);
 			return 0;
@@ -205,6 +356,24 @@ void *mremap(void *old_address __unused, size_t old_size __unused,
 	return NULL;
 }
 #endif
+
+UK_SYSCALL_DEFINE(int, msync, void*, addr, size_t, len, int, flags)
+{
+	struct mmap_addr *m;
+
+	(void)flags;
+	if (!len)
+		return 0;
+
+	m = mmap_find(addr, len);
+	if (!m) {
+		errno = ENOMEM;
+		return -1;
+	}
+	if (mmap_writeback(m, addr, len) < 0)
+		return -1;
+	return 0;
+}
 
 UK_SYSCALL_R_DEFINE(int, madvise, void*, addr, size_t, length, int, advice)
 {
