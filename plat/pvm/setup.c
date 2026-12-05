@@ -159,7 +159,13 @@ static const struct uk_pm_ops pvm_pm_ops = {
 	.syscrash = pvm_syscrash,
 };
 
-static __u8 pvm_bootinfo_mem[UKPLAT_BOOTINFO_SIZE(2)] __align(8);
+/* One mapping may be only the largest buddy hole. Keep several so the
+ * allocator has enough for a 1 MiB Unicode field and its copies.
+ */
+#define PVM_HEAP_REGIONS 16
+#define PVM_HEAP_TARGET (256UL << 20)
+
+static __u8 pvm_bootinfo_mem[UKPLAT_BOOTINFO_SIZE(PVM_HEAP_REGIONS)] __align(8);
 
 int ukplat_memregion_count(void)
 {
@@ -217,48 +223,83 @@ void uk_crash_populate_descr(struct uk_lcpu_except_err_ctx *ctx,
 	(void)descr;
 }
 
-static int pvm_publish_heap(void *base, unsigned long len)
+static int pvm_publish_heaps(void **bases, const unsigned long *lens, unsigned n)
 {
 	struct ukplat_bootinfo *bi = (struct ukplat_bootinfo *)pvm_bootinfo_mem;
-	struct ukplat_memregion_desc mrd = { 0 };
-	int rc;
+	unsigned i;
 
 	memset(bi, 0, sizeof(pvm_bootinfo_mem));
 	bi->magic = UKPLAT_BOOTINFO_MAGIC;
 	bi->version = UKPLAT_BOOTINFO_VERSION;
-	ukplat_memregion_list_init(&bi->mrds, 2);
+	ukplat_memregion_list_init(&bi->mrds, PVM_HEAP_REGIONS);
 
-	mrd.pbase = (__paddr_t)base;
-	mrd.vbase = (__vaddr_t)base;
-	mrd.pg_off = 0;
-	mrd.len = len;
-	mrd.pg_count = len / UK_PAGING_PAGE_SIZE;
-	mrd.type = UKPLAT_MEMRT_FREE;
-	mrd.flags = UKPLAT_MEMRF_READ | UKPLAT_MEMRF_WRITE;
-	rc = ukplat_memregion_list_insert(&bi->mrds, &mrd);
-	if (rc < 0)
-		return rc;
+	for (i = 0; i < n; i++) {
+		struct ukplat_memregion_desc mrd = { 0 };
+		int rc;
+
+		mrd.pbase = (__paddr_t)bases[i];
+		mrd.vbase = (__vaddr_t)bases[i];
+		mrd.pg_off = 0;
+		mrd.len = lens[i];
+		mrd.pg_count = lens[i] / UK_PAGING_PAGE_SIZE;
+		mrd.type = UKPLAT_MEMRT_FREE;
+		mrd.flags = UKPLAT_MEMRF_READ | UKPLAT_MEMRF_WRITE;
+		rc = ukplat_memregion_list_insert(&bi->mrds, &mrd);
+		if (rc < 0)
+			return rc;
+	}
 	ukplat_bootinfo_set(bi);
 	return 0;
+}
+
+static long pvm_map_anon(unsigned long len)
+{
+	return pvm_host(PVM_NR_MMAP, 0, (long)len, PVM_PROT_RW,
+			PVM_MAP_ANON_PRIVATE, -1, 0);
 }
 
 static int pvm_map_heap(void)
 {
 	static const unsigned long tries[] = {
-		512UL << 20, 128UL << 20, 32UL << 20, 8UL << 20, 1UL << 20,
+		512UL << 20, 256UL << 20, 128UL << 20, 64UL << 20, 32UL << 20,
+		8UL << 20, 1UL << 20,
 	};
+	void *bases[PVM_HEAP_REGIONS];
+	unsigned long lens[PVM_HEAP_REGIONS];
+	unsigned long total = 0;
+	unsigned long chunk = 0;
+	unsigned n = 0;
 	unsigned int i;
 
 	for (i = 0; i < ARRAY_SIZE(tries); i++) {
-		long rc = pvm_host(PVM_NR_MMAP, 0, (long)tries[i], PVM_PROT_RW,
-				   PVM_MAP_ANON_PRIVATE, -1, 0);
+		long rc = pvm_map_anon(tries[i]);
 
 		if (rc < 0)
 			continue;
-		if (pvm_publish_heap((void *)rc, tries[i]) == 0)
-			return 0;
+		bases[n] = (void *)rc;
+		lens[n] = tries[i];
+		chunk = tries[i];
+		total = tries[i];
+		n = 1;
+		break;
 	}
-	return -1;
+	if (!n)
+		return -1;
+
+	/* A 512 MiB request often does not fit under the stack. Repeat the
+	 * size that did fit until the allocator has 256 MiB.
+	 */
+	while (n < PVM_HEAP_REGIONS && total < PVM_HEAP_TARGET) {
+		long rc = pvm_map_anon(chunk);
+
+		if (rc < 0)
+			break;
+		bases[n] = (void *)rc;
+		lens[n] = chunk;
+		total += chunk;
+		n++;
+	}
+	return pvm_publish_heaps(bases, lens, n);
 }
 
 void ukplat_time_init(void)
