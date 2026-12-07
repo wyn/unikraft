@@ -3,3 +3,4 @@ munmap
 madvise
 mremap
 mprotect
+msync

@@ -357,21 +357,19 @@ void *mremap(void *old_address __unused, size_t old_size __unused,
 }
 #endif
 
-UK_SYSCALL_DEFINE(int, msync, void*, addr, size_t, len, int, flags)
+UK_SYSCALL_R_DEFINE(int, msync, void*, addr, size_t, length, int, flags)
 {
 	struct mmap_addr *m;
 
 	(void)flags;
-	if (!len)
+	if (!length)
 		return 0;
 
-	m = mmap_find(addr, len);
-	if (!m) {
-		errno = ENOMEM;
-		return -1;
-	}
-	if (mmap_writeback(m, addr, len) < 0)
-		return -1;
+	m = mmap_find(addr, length);
+	if (!m)
+		return -ENOMEM;
+	if (mmap_writeback(m, addr, length) < 0)
+		return -errno;
 	return 0;
 }
 
