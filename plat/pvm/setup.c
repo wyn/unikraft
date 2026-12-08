@@ -159,11 +159,11 @@ static const struct uk_pm_ops pvm_pm_ops = {
 	.syscrash = pvm_syscrash,
 };
 
-/* One mapping may be only the largest buddy hole. Keep several so the
- * allocator has enough for a 1 MiB Unicode field and its copies.
+/* One host mmap may fill only the largest free hole under the stack.
+ * Keep taking that size (then smaller leftovers) until the sandbox
+ * refuses, so NumPy's ~1 MiB Unicode temps still fit after pytest.
  */
-#define PVM_HEAP_REGIONS 16
-#define PVM_HEAP_TARGET (256UL << 20)
+#define PVM_HEAP_REGIONS 32
 
 static __u8 pvm_bootinfo_mem[UKPLAT_BOOTINFO_SIZE(PVM_HEAP_REGIONS)] __align(8);
 
@@ -266,39 +266,30 @@ static int pvm_map_heap(void)
 	};
 	void *bases[PVM_HEAP_REGIONS];
 	unsigned long lens[PVM_HEAP_REGIONS];
-	unsigned long total = 0;
-	unsigned long chunk = 0;
 	unsigned n = 0;
-	unsigned int i;
+	unsigned int ti;
 
-	for (i = 0; i < ARRAY_SIZE(tries); i++) {
-		long rc = pvm_map_anon(tries[i]);
+	/* Take the largest size that fits, then keep taking it until the
+	 * hole is gone. Step down through smaller sizes for leftovers.
+	 */
+	for (ti = 0; ti < ARRAY_SIZE(tries) && n < PVM_HEAP_REGIONS; ti++) {
+		unsigned long chunk = tries[ti];
 
-		if (rc < 0)
-			continue;
-		bases[n] = (void *)rc;
-		lens[n] = tries[i];
-		chunk = tries[i];
-		total = tries[i];
-		n = 1;
-		break;
+		for (;;) {
+			long rc;
+
+			if (n >= PVM_HEAP_REGIONS)
+				break;
+			rc = pvm_map_anon(chunk);
+			if (rc < 0)
+				break;
+			bases[n] = (void *)rc;
+			lens[n] = chunk;
+			n++;
+		}
 	}
 	if (!n)
 		return -1;
-
-	/* A 512 MiB request often does not fit under the stack. Repeat the
-	 * size that did fit until the allocator has 256 MiB.
-	 */
-	while (n < PVM_HEAP_REGIONS && total < PVM_HEAP_TARGET) {
-		long rc = pvm_map_anon(chunk);
-
-		if (rc < 0)
-			break;
-		bases[n] = (void *)rc;
-		lens[n] = chunk;
-		total += chunk;
-		n++;
-	}
 	return pvm_publish_heaps(bases, lens, n);
 }
 
