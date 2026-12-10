@@ -1210,6 +1210,19 @@ UK_SYSCALL_R_DEFINE(int, rename, const char*, oldpath, const char*, newpath)
 				      (long)AT_FDCWD, (long)newpath);
 }
 
+/*
+ * riscv64 musl implements rename() as renameat2. Flags other than 0
+ * (NOREPLACE, EXCHANGE, WHITEOUT) are not supported by ramfs.
+ */
+UK_SYSCALL_R_DEFINE(int, renameat2, int, olddirfd, const char*, oldpath,
+		    int, newdirfd, const char*, newpath, unsigned int, flags)
+{
+	if (flags != 0)
+		return -EINVAL;
+	return uk_syscall_do_renameat((long)olddirfd, (long)oldpath,
+				      (long)newdirfd, (long)newpath);
+}
+
 UK_TRACEPOINT(trace_vfs_chdir, "\"%s\"", const char*);
 UK_TRACEPOINT(trace_vfs_chdir_ret, "");
 UK_TRACEPOINT(trace_vfs_chdir_err, "%d", int);
@@ -2205,6 +2218,32 @@ UK_SYSCALL_R_DEFINE(int, chmod, const char*, pathname, mode_t, mode)
 	return 0;
 
 out_error:
+	trace_vfs_chmod_err(error);
+	return -error;
+}
+
+/*
+ * riscv64 musl implements chmod() as fchmodat. AT_SYMLINK_NOFOLLOW is not
+ * supported; callers that pass flags other than 0 get EINVAL.
+ */
+UK_SYSCALL_R_DEFINE(int, fchmodat, int, dirfd, const char*, pathname,
+		    mode_t, mode, int, flags)
+{
+	struct task *t = main_task;
+	char path[PATH_MAX];
+	int error;
+
+	if (flags != 0)
+		return -EINVAL;
+	trace_vfs_chmod(pathname, mode);
+	if ((error = taskat_conv(t, dirfd, pathname, path)) != 0)
+		goto out_errno;
+	error = sys_chmod(path, mode & UK_ALLPERMS);
+	if (error)
+		goto out_errno;
+	trace_vfs_chmod_ret();
+	return 0;
+out_errno:
 	trace_vfs_chmod_err(error);
 	return -error;
 }
