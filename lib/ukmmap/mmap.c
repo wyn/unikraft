@@ -51,6 +51,11 @@ struct mmap_addr {
 	off_t offset;
 	int prot;
 	int flags;
+	/* Pages from uk_palloc. mmap's length is not always a page multiple,
+	 * and uk_memalign rounded a 4MB map up to 8MB, which the buddy
+	 * allocator no longer had free after Python started.
+	 */
+	unsigned long npages;
 	struct mmap_addr *next;
 };
 
@@ -100,8 +105,27 @@ static int mmap_writeback(struct mmap_addr *m, void *addr, size_t len)
 	return 0;
 }
 
+static unsigned long mmap_page_count(size_t len)
+{
+	return (len + __PAGE_SIZE - 1) >> __PAGE_SHIFT;
+}
+
+/* Page allocator, not uk_memalign. The compat path stores a header and then
+ * rounds up to the next power-of-two page count, so a 4MB map asked for 8MB.
+ */
+static void *mmap_pages(struct uk_alloc *a, size_t len, unsigned long *npages)
+{
+	unsigned long n;
+
+	n = mmap_page_count(len);
+	if (!n)
+		return NULL;
+	*npages = n;
+	return uk_palloc(a, n);
+}
+
 static int mmap_track(void *mem, size_t len, size_t backed, int fd, off_t off,
-		      int prot, int flags)
+		      int prot, int flags, unsigned long npages)
 {
 	struct mmap_addr *tmp = mmap_addr, *last = NULL, *new;
 
@@ -121,6 +145,7 @@ static int mmap_track(void *mem, size_t len, size_t backed, int fd, off_t off,
 	new->offset = off;
 	new->prot = prot;
 	new->flags = flags;
+	new->npages = npages;
 	new->next = NULL;
 	if (!mmap_addr)
 		mmap_addr = new;
@@ -137,6 +162,7 @@ static void *mmap_file(void *addr, size_t len, int prot, int flags, int fildes,
 	void *mem;
 	int fd;
 	size_t done = 0;
+	unsigned long npages;
 
 	if (addr || (flags & MAP_FIXED) || off < 0) {
 		errno = EINVAL;
@@ -147,7 +173,7 @@ static void *mmap_file(void *addr, size_t len, int prot, int flags, int fildes,
 	if (fd < 0)
 		return MAP_FAILED;
 
-	mem = uk_memalign(a, __PAGE_SIZE, len);
+	mem = mmap_pages(a, len, &npages);
 	if (!mem) {
 		close(fd);
 		errno = ENOMEM;
@@ -164,7 +190,7 @@ static void *mmap_file(void *addr, size_t len, int prot, int flags, int fildes,
 
 			if (err == EINTR)
 				continue;
-			uk_free(a, mem);
+			uk_pfree(a, mem, npages);
 			close(fd);
 			errno = err;
 			return MAP_FAILED;
@@ -174,8 +200,8 @@ static void *mmap_file(void *addr, size_t len, int prot, int flags, int fildes,
 		done += (size_t)n;
 	}
 
-	if (mmap_track(mem, len, len, fd, off, prot, flags) < 0) {
-		uk_free(a, mem);
+	if (mmap_track(mem, len, len, fd, off, prot, flags, npages) < 0) {
+		uk_pfree(a, mem, npages);
 		close(fd);
 		errno = ENOMEM;
 		return MAP_FAILED;
@@ -262,7 +288,9 @@ UK_SYSCALL_DEFINE(void*, mmap, void*, addr, size_t, len, int, prot,
 	if (prot == 0 && backed > (8UL << 20))
 		backed = 8UL << 20;
 
-	void *mem = uk_memalign(uk_alloc_get_default(), __PAGE_SIZE, backed);
+	struct uk_alloc *a = uk_alloc_get_default();
+	unsigned long npages;
+	void *mem = mmap_pages(a, backed, &npages);
 	if (!mem) {
 		uk_pr_err("mmap alloc failed len=%zu backed=%zu\n", len,
 			  backed);
@@ -276,8 +304,8 @@ UK_SYSCALL_DEFINE(void*, mmap, void*, addr, size_t, len, int, prot,
 	if (prot != 0)
 		memset(mem, 0, backed);
 
-	if (mmap_track(mem, len, backed, -1, 0, prot, flags) < 0) {
-		uk_free(uk_alloc_get_default(), mem);
+	if (mmap_track(mem, len, backed, -1, 0, prot, flags, npages) < 0) {
+		uk_pfree(a, mem, npages);
 		errno = ENOMEM;
 		return MAP_FAILED;
 	}
@@ -331,8 +359,8 @@ UK_SYSCALL_DEFINE(int, munmap, void*, addr, size_t, len)
 
 			if (tmp->fd >= 0)
 				close(tmp->fd);
+			uk_pfree(uk_alloc_get_default(), addr, tmp->npages);
 			uk_free(uk_alloc_get_default(), tmp);
-			uk_free(uk_alloc_get_default(), addr);
 			return 0;
 		}
 

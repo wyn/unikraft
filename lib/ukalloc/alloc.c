@@ -121,12 +121,191 @@ static struct metadata_ifpages *uk_get_metadata(const void *ptr)
 	return (struct metadata_ifpages *) metadata;
 }
 
+static __sz slab_usable(const void *ptr);
+
 static __sz uk_getmallocsize(const void *ptr)
 {
-	struct metadata_ifpages *metadata = uk_get_metadata(ptr);
+	__sz slab = slab_usable(ptr);
+	struct metadata_ifpages *metadata;
 
+	if (slab)
+		return slab;
+
+	metadata = uk_get_metadata(ptr);
 	return (__sz)metadata->base + (__sz)(metadata->num_pages) *
 	       __PAGE_SIZE - (__sz)ptr;
+}
+
+/*
+ * Page malloc gives every object its own pages. Python and pytest allocate
+ * lots of sub-page objects; those split the buddy heap until a later
+ * contiguous request (a NumPy buffer, a traceback, the pytest cache) fails
+ * with ENOMEM while smaller pages are still free. Size classes below share
+ * whole pages and hand them back when the page drains.
+ *
+ * Slots are 64-byte aligned, which covers malloc and posix_memalign(..., 64).
+ * The page starts with this header, so a slot pointer is never page-aligned.
+ * Page-aligned pointers belong to uk_posix_memalign_ifpages, whose metadata
+ * lives on the previous page and whose first bytes are user data.
+ */
+#define SLAB_ALIGN 64
+#define SLAB_MAGIC 0x51AB51AB51AB51ABull
+
+struct slab_page {
+	unsigned long magic;
+	unsigned short stride;
+	unsigned short capacity;
+	unsigned short in_use;
+	unsigned short klass;
+	struct slab_page *next;
+	void *freelist;
+};
+
+UK_CTASSERT(sizeof(struct slab_page) <= SLAB_ALIGN);
+
+static const unsigned short slab_sizes[] = {
+	64, 128, 256, 512, 1024, 1536
+};
+#define SLAB_NCLASS (sizeof(slab_sizes) / sizeof(slab_sizes[0]))
+#define SLAB_MAX (slab_sizes[SLAB_NCLASS - 1])
+
+static struct slab_page *slab_partial[SLAB_NCLASS];
+
+static int slab_class_of(__sz size)
+{
+	unsigned int i;
+
+	if (!size || size > SLAB_MAX)
+		return -1;
+	for (i = 0; i < SLAB_NCLASS; i++) {
+		if (size <= slab_sizes[i])
+			return (int)i;
+	}
+	return -1;
+}
+
+static __sz slab_usable(const void *ptr)
+{
+	const struct slab_page *sp;
+	unsigned long off;
+	unsigned long idx;
+
+	if (!ptr || ((__uptr)ptr & (__PAGE_SIZE - 1)) == 0)
+		return 0;
+
+	sp = (const struct slab_page *)((__uptr)ptr & ~(__PAGE_SIZE - 1UL));
+	if (sp->magic != SLAB_MAGIC || !sp->stride)
+		return 0;
+
+	off = (__uptr)ptr - (__uptr)sp;
+	if (off < SLAB_ALIGN || ((off - SLAB_ALIGN) % sp->stride) != 0)
+		return 0;
+
+	idx = (off - SLAB_ALIGN) / sp->stride;
+	if (idx >= sp->capacity)
+		return 0;
+	return sp->stride;
+}
+
+static void slab_unlink(struct slab_page *sp)
+{
+	struct slab_page **pp = &slab_partial[sp->klass];
+
+	while (*pp) {
+		if (*pp == sp) {
+			*pp = sp->next;
+			sp->next = __NULL;
+			return;
+		}
+		pp = &(*pp)->next;
+	}
+}
+
+static struct slab_page *slab_new(struct uk_alloc *a, int klass)
+{
+	struct slab_page *sp;
+	unsigned int stride = slab_sizes[klass];
+	unsigned int cap = (__PAGE_SIZE - SLAB_ALIGN) / stride;
+	void *prev = __NULL;
+	unsigned int i;
+
+	sp = uk_palloc(a, 1);
+	if (!sp)
+		return __NULL;
+
+	sp->magic = SLAB_MAGIC;
+	sp->stride = (unsigned short)stride;
+	sp->capacity = (unsigned short)cap;
+	sp->in_use = 0;
+	sp->klass = (unsigned short)klass;
+	sp->next = __NULL;
+
+	for (i = cap; i-- > 0;) {
+		void *slot = (char *)sp + SLAB_ALIGN + (i * stride);
+
+		*(void **)slot = prev;
+		prev = slot;
+	}
+	sp->freelist = prev;
+	return sp;
+}
+
+static void *slab_malloc(struct uk_alloc *a, __sz size)
+{
+	int klass = slab_class_of(size);
+	struct slab_page *sp;
+	void *ptr;
+
+	if (klass < 0)
+		return __NULL;
+
+	sp = slab_partial[klass];
+	if (!sp) {
+		sp = slab_new(a, klass);
+		if (!sp)
+			return __NULL;
+		slab_partial[klass] = sp;
+	}
+
+	ptr = sp->freelist;
+	UK_ASSERT(ptr);
+	sp->freelist = *(void **)ptr;
+	sp->in_use++;
+	if (!sp->freelist) {
+		slab_partial[klass] = sp->next;
+		sp->next = __NULL;
+	}
+	return ptr;
+}
+
+/* 1 if ptr was a slab slot (freed, or refused because it was not a slot). */
+static int slab_free(struct uk_alloc *a, void *ptr)
+{
+	struct slab_page *sp;
+	int was_full;
+
+	if (!slab_usable(ptr))
+		return 0;
+
+	sp = (struct slab_page *)((__uptr)ptr & ~(__PAGE_SIZE - 1UL));
+	was_full = (sp->freelist == __NULL);
+	*(void **)ptr = sp->freelist;
+	sp->freelist = ptr;
+
+	UK_ASSERT(sp->in_use > 0);
+	sp->in_use--;
+	if (sp->in_use == 0) {
+		if (!was_full)
+			slab_unlink(sp);
+		sp->magic = 0;
+		uk_pfree(a, sp, 1);
+		return 1;
+	}
+	if (was_full) {
+		sp->next = slab_partial[sp->klass];
+		slab_partial[sp->klass] = sp;
+	}
+	return 1;
 }
 
 /* This is a very simple, naive implementation of malloc.
@@ -155,6 +334,9 @@ void *uk_malloc_ifpages(struct uk_alloc *a, __sz size)
 	/* check for invalid size and overflow */
 	if (!size || realsize < size)
 		return __NULL;
+
+	if (size <= SLAB_MAX)
+		return slab_malloc(a, size);
 
 	num_pages = size_to_num_pages(realsize);
 	intptr = (__uptr)uk_palloc(a, num_pages);
@@ -186,6 +368,9 @@ void uk_free_ifpages(struct uk_alloc *a, void *ptr)
 
 	UK_ASSERT(a);
 	if (!ptr)
+		return;
+
+	if (slab_free(a, ptr))
 		return;
 
 #ifdef CONFIG_HAVE_MEMTAG
@@ -253,6 +438,18 @@ int uk_posix_memalign_ifpages(struct uk_alloc *a,
 	 */
 	if (!size) {
 		return EINVAL;
+	}
+
+	/* Small aligned buffers share slab pages. align <= 64 is satisfied
+	 * because every slot is 64-byte aligned.
+	 */
+	if (size <= SLAB_MAX && align <= SLAB_ALIGN) {
+		void *slot = slab_malloc(a, size);
+
+		if (!slot)
+			return ENOMEM;
+		*memptr = slot;
+		return 0;
 	}
 
 	/* For page-aligned memory blocks (align is a power of two, this is true
